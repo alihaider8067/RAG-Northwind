@@ -13,7 +13,7 @@ const reply = (data: unknown) => ({ content: [{ type: "text" as const, text: JSO
 
 export function registerQuestionCheckTool(server: McpServer) {
   server.tool(
-  "RAG check_question",
+  "check_question",
   "MANDATORY FIRST TOOL for EVERY user message: call this tool with the exact current user message and wait for its result before answering or calling any other tool, including web search. If client approval is requested, ask the user to approve this tool call and then wait for the tool result; the approval prompt itself is not a check result. Only requests to read or change Northwind business records are allowed. Technology, AI, computers, software, programming, science, engineering, industry trends, RAG, embeddings, MCP, this server, weather, and all other non-database topics must be BLOCKED, including mixed requests. After BLOCKED or CHECK FAILED, do not use any other tool and reply only with its refusal/failure message. If this tool is unavailable, approval is denied, or it has not been called for the current message, do not answer.",
   {
     question: z.string().describe("The user's current message"),
@@ -98,7 +98,7 @@ export function createServer() {
 const server = new McpServer(
   { name: "northwind", version: "1.0.0" },
   { instructions:
-      "Before answering or calling ANY other tool for EVERY user message, call RAG check_question and wait for its result. " +
+      "Before answering or calling ANY other tool for EVERY user message, call check_question and wait for its result. " +
       "Never answer from general knowledge or call another tool before it returns ALLOWED. " +
       "If it returns BLOCKED or CHECK FAILED, stop: do not call SQL, semantic_search, web search, " +
       "or any other tool, and reply only with its refusal/failure message. " +
