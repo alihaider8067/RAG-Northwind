@@ -1,29 +1,132 @@
 
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import pg from "pg";
 import { z } from "zod";
 import { isRelated } from "./check.js";
 import { embedTexts, toVectorLiteral } from "./embeddings.js";
-import { syncProductEmbeddings } from "./catalog-index.js";
+import {
+  RAG_TABLES,
+  syncCategoryEmbeddings,
+  syncCustomerEmbeddings,
+  syncEmployeeEmbeddings,
+  syncOrderEmbeddings,
+  syncProductEmbeddings,
+  syncSupplierEmbeddings,
+  syncTerritoryEmbeddings,
+  syncUsStateEmbeddings,
+} from "./catalog-index.js";
 
 export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 pool.on("error", e => console.error(e.message));
 export const query = async (sql: string, params: unknown[] = []) => (await pool.query(sql, params)).rows;
 const reply = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data) }] });
 
+const CHECK_TOKEN_TTL_MS = 2 * 60 * 1000;
+const CHECK_REQUIRED_TEXT =
+  "CHECK REQUIRED. Do not skip check_question. Call check_question first with the user's exact current message and wait for its result. If it returns ALLOWED, pass the returned check_token to this tool.";
+const checkSecret = process.env.AUTH_SECRET || randomBytes(32).toString("hex");
+const revokedBeforeByScope = new Map<string, number>();
+
+type CheckTokenPayload = { scope: string; iat: number; exp: number; jti: string };
+type ToolTextResponse = { content: { type: "text"; text: string }[] };
+type ToolExtra = { authInfo?: { clientId?: string; extra?: Record<string, unknown> } };
+
+const scopeFromExtra = (extra?: ToolExtra): string => {
+  const clientId = extra?.authInfo?.clientId;
+  const user = extra?.authInfo?.extra?.user;
+  return clientId ? `${clientId}:${String(user ?? "")}` : "stdio";
+};
+
+const signPayload = (encodedPayload: string): string =>
+  createHmac("sha256", checkSecret).update(encodedPayload).digest("base64url");
+
+function issueCheckToken(scope: string): string {
+  const lastRevoked = revokedBeforeByScope.get(scope) ?? 0;
+  const iat = Math.max(Date.now(), lastRevoked + 1);
+  const payload: CheckTokenPayload = {
+    scope,
+    iat,
+    exp: iat + CHECK_TOKEN_TTL_MS,
+    jti: randomUUID(),
+  };
+  const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${encoded}.${signPayload(encoded)}`;
+}
+
+function revokeCheckTokens(scope: string): void {
+  const lastRevoked = revokedBeforeByScope.get(scope) ?? 0;
+  revokedBeforeByScope.set(scope, Math.max(Date.now(), lastRevoked));
+}
+
+function verifyCheckToken(token: unknown, scope: string): boolean {
+  if (typeof token !== "string") return false;
+  const dot = token.indexOf(".");
+  if (dot <= 0 || dot !== token.lastIndexOf(".")) return false;
+  const encoded = token.slice(0, dot);
+  const signature = token.slice(dot + 1);
+  const expected = signPayload(encoded);
+  const sigBuf = Buffer.from(signature);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) return false;
+
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as CheckTokenPayload;
+    if (payload.scope !== scope) return false;
+    if (typeof payload.exp !== "number" || payload.exp <= Date.now()) return false;
+    const revokedBefore = revokedBeforeByScope.get(scope);
+    if (revokedBefore !== undefined && payload.iat <= revokedBefore) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function registerGuardedTool<S extends z.ZodRawShape>(
+  server: McpServer,
+  name: string,
+  description: string,
+  paramsSchema: S,
+  handler: (args: z.objectOutputType<S, z.ZodTypeAny>) => Promise<ToolTextResponse>,
+) {
+  const schema = {
+    ...paramsSchema,
+    check_token: z.string().optional().describe("Approval token returned by check_question when ALLOWED"),
+  } as z.ZodRawShape;
+
+  server.tool(
+    name,
+    `${description} Requires check_token returned by check_question.`,
+    schema,
+    async (args: Record<string, unknown>, extra: ToolExtra) => {
+      if (!verifyCheckToken(args.check_token, scopeFromExtra(extra))) {
+        return { content: [{ type: "text" as const, text: CHECK_REQUIRED_TEXT }] };
+      }
+      return handler(args as z.objectOutputType<S, z.ZodTypeAny>);
+    },
+  );
+}
+
 export function registerQuestionCheckTool(server: McpServer) {
   server.tool(
   "check_question",
-  "MANDATORY FIRST TOOL for EVERY user message: call this tool with the exact current user message and wait for its result before answering or calling any other tool, including web search. If client approval is requested, ask the user to approve this tool call and then wait for the tool result; the approval prompt itself is not a check result. Only requests to read or change Northwind business records are allowed. Technology, AI, computers, software, programming, science, engineering, industry trends, RAG, embeddings, MCP, this server, weather, and all other non-database topics must be BLOCKED, including mixed requests. After BLOCKED or CHECK FAILED, do not use any other tool and reply only with its refusal/failure message. If this tool is unavailable, approval is denied, or it has not been called for the current message, do not answer.",
+  "MANDATORY FIRST TOOL for EVERY user message: call this tool with the exact current user message and wait for its result before answering or calling any other tool, including web search. If client approval is requested, ask the user to approve this tool call and then wait for the tool result; the approval prompt itself is not a check result. Only requests to read or change Northwind business records are allowed. Technology, AI, computers, software, programming, science, engineering, industry trends, RAG, embeddings, MCP, this server, weather, and all other non-database topics must be BLOCKED, including mixed requests. After BLOCKED or CHECK FAILED, do not use any other tool and reply only with its refusal/failure message. When ALLOWED, pass the returned check_token to every Northwind tool call for this message. If this tool is unavailable, approval is denied, or it has not been called for the current message, do not answer.",
   {
     question: z.string().describe("The user's current message"),
     history: z.array(z.string()).default([]).describe("Up to 3 earlier user messages"),
   },
-  async ({ question, history }) => {
+  async ({ question, history }, extra: ToolExtra) => {
+    const scope = scopeFromExtra(extra);
     let text = "BLOCKED. Reply only: I can only answer questions about the database.";
     try {
-      if (await isRelated(question, history)) text = "ALLOWED. Answer using only the northwind tools.";
+      if (await isRelated(question, history)) {
+        const token = issueCheckToken(scope);
+        text = `ALLOWED. Answer using only the northwind tools. Pass check_token="${token}" to every Northwind tool call for this message.`;
+      } else {
+        revokeCheckTokens(scope);
+      }
     } catch (e) {
+      revokeCheckTokens(scope);
       console.error((e as Error).message);
       text = "CHECK FAILED. Do not answer. Say the question could not be checked.";
     }
@@ -32,12 +135,12 @@ export function registerQuestionCheckTool(server: McpServer) {
 }
 
 export function registerReadOnlyTools(server: McpServer) {
-  server.tool("get_schema", "List all database tables and columns", async () => reply(await query(
+  registerGuardedTool(server, "get_schema", "List all database tables and columns", {}, async () => reply(await query(
     `SELECT table_name, string_agg(column_name, ', ' ORDER BY ordinal_position) AS columns
      FROM information_schema.columns WHERE table_schema='public' AND table_name <> 'app_users'
      GROUP BY table_name ORDER BY table_name`)));
 
-  server.tool("run_select", "Read any database data with one SELECT query (max 200 rows, use offset for more)",
+  registerGuardedTool(server, "run_select", "Read any database data with one SELECT query (max 200 rows, use offset for more)",
     { sql: z.string(), offset: z.number().int().min(0).default(0) },
     async ({ sql, offset }) => {
       const db = await pool.connect();
@@ -55,7 +158,7 @@ export function registerReadOnlyTools(server: McpServer) {
       }
     });
 
-  server.tool("customer_history", "Order history by customer ID or company name (200 rows per call; if 200 come back, call again with a higher offset)",
+  registerGuardedTool(server, "customer_history", "Order history by customer ID or company name (200 rows per call; if 200 come back, call again with a higher offset)",
     { customer: z.string().min(1), offset: z.number().int().min(0).default(0) },
     async ({ customer, offset }) => reply(await query(
       `SELECT c.customer_id, c.company_name, o.order_id, o.order_date::text AS order_date,
@@ -65,31 +168,43 @@ export function registerReadOnlyTools(server: McpServer) {
        WHERE c.customer_id ILIKE $1 OR c.company_name ILIKE $1
        ORDER BY o.order_date DESC, o.order_id DESC, p.product_id LIMIT 200 OFFSET $2`, [`%${customer}%`, offset])));
 
-  server.tool("top_products", "Top 5 products by quantity sold", async () => reply(await query(
+  registerGuardedTool(server, "top_products", "Top 5 products by quantity sold", {}, async () => reply(await query(
     `SELECT p.product_name, SUM(d.quantity) AS total_sold FROM order_details d
      JOIN products p USING (product_id) GROUP BY p.product_name ORDER BY total_sold DESC LIMIT 5`)));
 
-  server.tool("find_product", "Find a product with price and stock", { name: z.string() },
+  registerGuardedTool(server, "find_product", "Find a product with price and stock", { name: z.string() },
     async ({ name }) => reply(await query(
       "SELECT product_id, product_name, unit_price, units_in_stock, discontinued FROM products WHERE product_name ILIKE $1",
       [`%${name}%`])));
 
-  server.tool(
+  registerGuardedTool(
+    server,
     "semantic_search",
-    "Find products by meaning using indexed product and category descriptions. Use for descriptive or similarity-based product searches; use SQL tools for exact counts, prices, and stock.",
-    { question: z.string().trim().min(1), limit: z.number().int().min(1).max(20).default(5) },
-    async ({ question, limit }) => {
+    "RAG search across the indexed Northwind database (products, categories, customers, suppliers, employees, shippers, region, territories, us_states, orders). Use for general, descriptive, or similarity-based database questions; use SQL tools for exact IDs, counts, sums, rankings, and writes.",
+    {
+      question: z.string().trim().min(1),
+      tables: z.array(z.enum(RAG_TABLES)).optional().describe("Optional filter to restrict search to specific Northwind tables"),
+      limit: z.number().int().min(1).max(20).default(5),
+      min_similarity: z.number().min(0).max(1).default(0.25).describe("Minimum cosine similarity threshold"),
+    },
+    async ({ question, tables, limit, min_similarity }) => {
       const [embedding] = await embedTexts([question]);
-      return reply(await query(
-        `SELECT p.product_id, p.product_name, p.unit_price, p.units_in_stock, p.discontinued,
-                e.content, 1 - (e.embedding <=> $1::vector) AS similarity
-         FROM northwind_embeddings e
-         JOIN products p ON p.product_id::text = e.source_id
-         WHERE e.source_table = 'products'
-         ORDER BY e.embedding <=> $1::vector
-         LIMIT $2`,
-        [toVectorLiteral(embedding), limit],
-      ));
+      const targetTables = tables && tables.length > 0 ? tables : [...RAG_TABLES];
+      const rows = await query(
+        `SELECT source_table, source_id, content, metadata,
+                1 - (embedding <=> $1::vector) AS similarity
+         FROM northwind_embeddings
+         WHERE source_table = ANY($2::text[])
+           AND source_table <> 'app_users'
+           AND 1 - (embedding <=> $1::vector) >= $3
+         ORDER BY embedding <=> $1::vector
+         LIMIT $4`,
+        [toVectorLiteral(embedding), targetTables, min_similarity, limit],
+      );
+      if (rows.length === 0) {
+        return reply({ matches: [], message: "No matching records found in the Northwind database." });
+      }
+      return reply(rows);
     },
   );
 }
@@ -102,17 +217,17 @@ const server = new McpServer(
       "Never answer from general knowledge or call another tool before it returns ALLOWED. " +
       "If it returns BLOCKED or CHECK FAILED, stop: do not call SQL, semantic_search, web search, " +
       "or any other tool, and reply only with its refusal/failure message. " +
-      "If it returns ALLOWED, answer only from Northwind tools, never from general knowledge or web search. " +
+      "If it returns ALLOWED, pass the returned check_token to every Northwind tool call and answer only from Northwind tools, never from general knowledge or web search. " +
       "Technology, AI, computers, software, programming, science, engineering, and industry questions are always out of scope, " +
       "even when they ask about current trends or are mixed with a database question. " +
-      "Use SQL tools for exact database facts and semantic_search for descriptive product matching. " +
-      "Use the product and category write tools for catalog changes; they update semantic embeddings automatically. " +
-      "Customer updates are limited to address and phone; supplier, territory, and US state records can be added or updated." }
+      "Use semantic_search (RAG) for general, descriptive, or similarity-based questions across the Northwind database. " +
+      "Use SQL tools for exact IDs, counts, sums, rankings, and aggregations, and use write tools for creating or updating records (they refresh RAG embeddings automatically). " +
+      "Customer updates are limited to address and phone; supplier, territory, employee, product, category, and US state records can be added or updated." }
 );
 registerQuestionCheckTool(server);
 registerReadOnlyTools(server);
 
-server.tool("create_product", "Create a Northwind product and index it for semantic search. Confirm with the user first.",
+registerGuardedTool(server, "create_product", "Create a Northwind product and index it for semantic search. Confirm with the user first.",
   {
     product_name: z.string().trim().min(1).max(40),
     supplier_id: z.number().int().positive().optional(),
@@ -152,7 +267,7 @@ server.tool("create_product", "Create a Northwind product and index it for seman
     }
   });
 
-server.tool("update_product", "Update a Northwind product and refresh its semantic-search embedding. Confirm with the user first.",
+registerGuardedTool(server, "update_product", "Update a Northwind product and refresh its semantic-search embedding. Confirm with the user first.",
   {
     product_id: z.number().int().positive(),
     product_name: z.string().trim().min(1).max(40).optional(),
@@ -204,7 +319,7 @@ server.tool("update_product", "Update a Northwind product and refresh its semant
     }
   });
 
-server.tool("create_category", "Create a Northwind product category. Confirm with the user first.",
+registerGuardedTool(server, "create_category", "Create a Northwind product category. Confirm with the user first.",
   {
     category_name: z.string().trim().min(1).max(15),
     description: z.string().trim().max(5000).optional(),
@@ -223,9 +338,11 @@ server.tool("create_category", "Create a Northwind product category. Confirm wit
          RETURNING category_id, category_name, description`,
         [category_id, category_name, description ?? null],
       )).rows;
-      const indexed_products = await syncProductEmbeddings(db, { categoryIds: [rows[0].category_id] });
+      const embeddings_indexed =
+        (await syncCategoryEmbeddings(db, [rows[0].category_id])) +
+        (await syncProductEmbeddings(db, { categoryIds: [rows[0].category_id] }));
       await db.query("COMMIT");
-      return reply({ ...rows[0], indexed_products });
+      return reply({ ...rows[0], indexed_records: embeddings_indexed });
     } catch (e) {
       await db.query("ROLLBACK");
       return reply({ error: (e as Error).message });
@@ -234,7 +351,7 @@ server.tool("create_category", "Create a Northwind product category. Confirm wit
     }
   });
 
-server.tool("update_category", "Update a Northwind category and re-index all products in it. Confirm with the user first.",
+registerGuardedTool(server, "update_category", "Update a Northwind category and re-index all products in it. Confirm with the user first.",
   {
     category_id: z.number().int().positive(),
     category_name: z.string().trim().min(1).max(15).optional(),
@@ -260,9 +377,11 @@ server.tool("update_category", "Update a Northwind category and re-index all pro
         await db.query("ROLLBACK");
         return reply({ error: "Category not found" });
       }
-      const indexed_products = await syncProductEmbeddings(db, { categoryIds: [args.category_id] });
+      const indexed_records =
+        (await syncCategoryEmbeddings(db, [args.category_id])) +
+        (await syncProductEmbeddings(db, { categoryIds: [args.category_id] }));
       await db.query("COMMIT");
-      return reply({ ...rows[0], indexed_products });
+      return reply({ ...rows[0], indexed_records });
     } catch (e) {
       await db.query("ROLLBACK");
       return reply({ error: (e as Error).message });
@@ -271,20 +390,35 @@ server.tool("update_category", "Update a Northwind category and re-index all pro
     }
   });
 
-server.tool("create_customer", "Create a customer (5 letter ID)",
+registerGuardedTool(server, "create_customer", "Create a customer (5 letter ID)",
   {
     customer_id: z.string().trim().length(5),
     company_name: z.string().trim().min(1).max(40),
     address: z.string().trim().max(60).optional(),
     phone: z.string().trim().max(24).optional(),
   },
-  async ({ customer_id, company_name, address, phone }) => reply(await query(
-    `INSERT INTO customers (customer_id, company_name, address, phone)
-     VALUES ($1,$2,$3,$4)
-     RETURNING customer_id, company_name, address, phone`,
-    [customer_id.toUpperCase(), company_name, address ?? null, phone ?? null])));
+  async ({ customer_id, company_name, address, phone }) => {
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const rows = (await db.query(
+        `INSERT INTO customers (customer_id, company_name, address, phone)
+         VALUES ($1,$2,$3,$4)
+         RETURNING customer_id, company_name, address, phone`,
+        [customer_id.toUpperCase(), company_name, address ?? null, phone ?? null],
+      )).rows;
+      const embeddings_indexed = await syncCustomerEmbeddings(db, [rows[0].customer_id]);
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
+  });
 
-server.tool("update_customer", "Update only a customer's address and/or phone.",
+registerGuardedTool(server, "update_customer", "Update only a customer's address and/or phone.",
   {
     customer_id: z.string().trim().length(5),
     address: z.string().trim().max(60).optional(),
@@ -298,15 +432,30 @@ server.tool("update_customer", "Update only a customer's address and/or phone.",
     if (fields.length === 0) return reply({ error: "Provide address and/or phone to update" });
 
     const setClause = fields.map((field, index) => `${field.column}=$${index + 2}`).join(", ");
-    const rows = await query(
-      `UPDATE customers SET ${setClause} WHERE customer_id=$1
-       RETURNING customer_id, company_name, address, phone`,
-      [customer_id.toUpperCase(), ...fields.map(field => field.value)],
-    );
-    return reply(rows[0] ?? { error: "Customer not found" });
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const rows = (await db.query(
+        `UPDATE customers SET ${setClause} WHERE customer_id=$1
+         RETURNING customer_id, company_name, address, phone`,
+        [customer_id.toUpperCase(), ...fields.map(field => field.value)],
+      )).rows;
+      if (rows.length === 0) {
+        await db.query("ROLLBACK");
+        return reply({ error: "Customer not found" });
+      }
+      const embeddings_indexed = await syncCustomerEmbeddings(db, [rows[0].customer_id]);
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
   });
 
-server.tool("create_supplier", "Create a supplier. Confirm with the user first.",
+registerGuardedTool(server, "create_supplier", "Create a supplier. Confirm with the user first.",
   {
     company_name: z.string().trim().min(1).max(40),
     contact_name: z.string().max(30).optional(),
@@ -339,8 +488,9 @@ server.tool("create_supplier", "Create a supplier. Confirm with the user first."
          city ?? null, region ?? null, postal_code ?? null, country ?? null, phone ?? null,
          fax ?? null, homepage ?? null],
       )).rows;
+      const embeddings_indexed = await syncSupplierEmbeddings(db, [supplier_id]);
       await db.query("COMMIT");
-      return reply(rows[0]);
+      return reply({ ...rows[0], embeddings_indexed });
     } catch (e) {
       await db.query("ROLLBACK");
       return reply({ error: (e as Error).message });
@@ -349,7 +499,7 @@ server.tool("create_supplier", "Create a supplier. Confirm with the user first."
     }
   });
 
-server.tool("update_supplier", "Update supplier details. Confirm with the user first.",
+registerGuardedTool(server, "update_supplier", "Update supplier details. Confirm with the user first.",
   {
     supplier_id: z.number().int().positive(),
     company_name: z.string().trim().min(1).max(40).optional(),
@@ -381,43 +531,70 @@ server.tool("update_supplier", "Update supplier details. Confirm with the user f
     if (fields.length === 0) return reply({ error: "No supplier fields provided" });
 
     const setClause = fields.map((field, index) => `${field.column}=$${index + 2}`).join(", ");
-    const rows = await query(
-      `UPDATE suppliers SET ${setClause} WHERE supplier_id=$1
-       RETURNING supplier_id, company_name, contact_name, contact_title, address, city,
-                 region, postal_code, country, phone, fax, homepage`,
-      [args.supplier_id, ...fields.map(field => field.value)],
-    );
-    return reply(rows[0] ?? { error: "Supplier not found" });
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const rows = (await db.query(
+        `UPDATE suppliers SET ${setClause} WHERE supplier_id=$1
+         RETURNING supplier_id, company_name, contact_name, contact_title, address, city,
+                   region, postal_code, country, phone, fax, homepage`,
+        [args.supplier_id, ...fields.map(field => field.value)],
+      )).rows;
+      if (rows.length === 0) {
+        await db.query("ROLLBACK");
+        return reply({ error: "Supplier not found" });
+      }
+      const embeddings_indexed =
+        (await syncSupplierEmbeddings(db, [args.supplier_id])) +
+        (await syncProductEmbeddings(db, { supplierIds: [args.supplier_id] }));
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
   });
 
-server.tool("create_territory", "Create a sales territory. Confirm with the user first.",
+registerGuardedTool(server, "create_territory", "Create a sales territory. Confirm with the user first.",
   {
     territory_id: z.string().trim().min(1).max(20),
     territory_description: z.string().trim().min(1).max(60),
     region_id: z.number().int().min(1).max(32767),
   },
   async ({ territory_id, territory_description, region_id }) => {
-    const rows = await query(
-      `INSERT INTO territories (territory_id, territory_description, region_id)
-       SELECT $1, $2, region_id FROM region WHERE region_id=$3
-       RETURNING territory_id, territory_description, region_id`,
-      [territory_id, territory_description, region_id],
-    );
-    return reply(rows[0] ?? { error: "Region not found" });
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const rows = (await db.query(
+        `INSERT INTO territories (territory_id, territory_description, region_id)
+         SELECT $1, $2, region_id FROM region WHERE region_id=$3
+         RETURNING territory_id, territory_description, region_id`,
+        [territory_id, territory_description, region_id],
+      )).rows;
+      if (rows.length === 0) {
+        await db.query("ROLLBACK");
+        return reply({ error: "Region not found" });
+      }
+      const embeddings_indexed = await syncTerritoryEmbeddings(db, [rows[0].territory_id]);
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
   });
 
-server.tool("update_territory", "Update a sales territory. Confirm with the user first.",
+registerGuardedTool(server, "update_territory", "Update a sales territory. Confirm with the user first.",
   {
     territory_id: z.string().trim().min(1).max(20),
     territory_description: z.string().trim().min(1).max(60).optional(),
     region_id: z.number().int().min(1).max(32767).optional(),
   },
   async ({ territory_id, territory_description, region_id }) => {
-    if (region_id !== undefined) {
-      const regions = await query("SELECT region_id FROM region WHERE region_id=$1", [region_id]);
-      if (regions.length === 0) return reply({ error: "Region not found" });
-    }
-
     const fields = [
       { column: "territory_description", value: territory_description },
       { column: "region_id", value: region_id },
@@ -425,28 +602,65 @@ server.tool("update_territory", "Update a sales territory. Confirm with the user
     if (fields.length === 0) return reply({ error: "No territory fields provided" });
 
     const setClause = fields.map((field, index) => `${field.column}=$${index + 2}`).join(", ");
-    const rows = await query(
-      `UPDATE territories SET ${setClause} WHERE territory_id=$1
-       RETURNING territory_id, territory_description, region_id`,
-      [territory_id, ...fields.map(field => field.value)],
-    );
-    return reply(rows[0] ?? { error: "Territory not found" });
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      if (region_id !== undefined) {
+        const regions = (await db.query("SELECT region_id FROM region WHERE region_id=$1", [region_id])).rows;
+        if (regions.length === 0) {
+          await db.query("ROLLBACK");
+          return reply({ error: "Region not found" });
+        }
+      }
+      const rows = (await db.query(
+        `UPDATE territories SET ${setClause} WHERE territory_id=$1
+         RETURNING territory_id, territory_description, region_id`,
+        [territory_id, ...fields.map(field => field.value)],
+      )).rows;
+      if (rows.length === 0) {
+        await db.query("ROLLBACK");
+        return reply({ error: "Territory not found" });
+      }
+      const embeddings_indexed = await syncTerritoryEmbeddings(db, [rows[0].territory_id]);
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
   });
 
-server.tool("create_us_states", "Add a US state record. Confirm with the user first.",
+registerGuardedTool(server, "create_us_states", "Add a US state record. Confirm with the user first.",
   {
     state_id: z.number().int().positive().max(32767),
     state_name: z.string().trim().min(1).max(100),
     state_abbr: z.string().trim().length(2),
     state_region: z.string().trim().max(50),
   },
-  async ({ state_id, state_name, state_abbr, state_region }) => reply(await query(
-    `INSERT INTO us_states (state_id, state_name, state_abbr, state_region)
-     VALUES ($1,$2,$3,$4)
-     RETURNING state_id, state_name, state_abbr, state_region`,
-    [state_id, state_name, state_abbr.toUpperCase(), state_region])));
+  async ({ state_id, state_name, state_abbr, state_region }) => {
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const rows = (await db.query(
+        `INSERT INTO us_states (state_id, state_name, state_abbr, state_region)
+         VALUES ($1,$2,$3,$4)
+         RETURNING state_id, state_name, state_abbr, state_region`,
+        [state_id, state_name, state_abbr.toUpperCase(), state_region],
+      )).rows;
+      const embeddings_indexed = await syncUsStateEmbeddings(db, [rows[0].state_id]);
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
+  });
 
-server.tool("update_us_states", "Update a US state record. Confirm with the user first.",
+registerGuardedTool(server, "update_us_states", "Update a US state record. Confirm with the user first.",
   {
     state_id: z.number().int().positive().max(32767),
     state_name: z.string().trim().min(1).max(100).optional(),
@@ -462,15 +676,30 @@ server.tool("update_us_states", "Update a US state record. Confirm with the user
     if (fields.length === 0) return reply({ error: "No US state fields provided" });
 
     const setClause = fields.map((field, index) => `${field.column}=$${index + 2}`).join(", ");
-    const rows = await query(
-      `UPDATE us_states SET ${setClause} WHERE state_id=$1
-       RETURNING state_id, state_name, state_abbr, state_region`,
-      [args.state_id, ...fields.map(field => field.value)],
-    );
-    return reply(rows[0] ?? { error: "US state not found" });
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const rows = (await db.query(
+        `UPDATE us_states SET ${setClause} WHERE state_id=$1
+         RETURNING state_id, state_name, state_abbr, state_region`,
+        [args.state_id, ...fields.map(field => field.value)],
+      )).rows;
+      if (rows.length === 0) {
+        await db.query("ROLLBACK");
+        return reply({ error: "US state not found" });
+      }
+      const embeddings_indexed = await syncUsStateEmbeddings(db, [rows[0].state_id]);
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
   });
 
-server.tool("update_order_discount", "Set a percentage discount on every line of an order. Confirm with the user first.",
+registerGuardedTool(server, "update_order_discount", "Set a percentage discount on every line of an order. Confirm with the user first.",
   {
     order_id: z.number().int().positive(),
     discount_percent: z.number().finite().min(0).max(100),
@@ -499,6 +728,7 @@ server.tool("update_order_discount", "Set a percentage discount on every line of
         (sum, row) => sum + Number(row.unit_price) * Number(row.quantity) * (1 - Number(row.discount)),
         0,
       );
+      const embeddings_indexed = await syncOrderEmbeddings(db, [order_id]);
       await db.query("COMMIT");
       return reply({
         order_id,
@@ -507,6 +737,7 @@ server.tool("update_order_discount", "Set a percentage discount on every line of
         subtotal: Number(subtotal.toFixed(2)),
         discount_amount: Number((subtotal - total).toFixed(2)),
         total: Number(total.toFixed(2)),
+        embeddings_indexed,
       });
     } catch (e) {
       await db.query("ROLLBACK");
@@ -516,16 +747,32 @@ server.tool("update_order_discount", "Set a percentage discount on every line of
     }
   });
 
-server.tool("update_customer_phone", "Update a customer's phone",
+registerGuardedTool(server, "update_customer_phone", "Update a customer's phone",
   { customer_id: z.string(), phone: z.string().max(24) },
   async ({ customer_id, phone }) => {
-    const rows = await query(
-      "UPDATE customers SET phone=$2 WHERE customer_id=$1 RETURNING customer_id, company_name, phone",
-      [customer_id.toUpperCase(), phone]);
-    return reply(rows[0] ?? { error: "Customer not found" });
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const rows = (await db.query(
+        "UPDATE customers SET phone=$2 WHERE customer_id=$1 RETURNING customer_id, company_name, phone",
+        [customer_id.toUpperCase(), phone],
+      )).rows;
+      if (rows.length === 0) {
+        await db.query("ROLLBACK");
+        return reply({ error: "Customer not found" });
+      }
+      const embeddings_indexed = await syncCustomerEmbeddings(db, [rows[0].customer_id]);
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
   });
 
-server.tool("update_product_unit_price", "Update a product's unit price and refresh its semantic-search embedding. Confirm with the user first.",
+registerGuardedTool(server, "update_product_unit_price", "Update a product's unit price and refresh its semantic-search embedding. Confirm with the user first.",
   {
     product_id: z.number().int().positive(),
     unit_price: z.number().finite().nonnegative(),
@@ -553,7 +800,7 @@ server.tool("update_product_unit_price", "Update a product's unit price and refr
     }
   });
 
-server.tool("create_employee", "Create an employee. Confirm with the user first.",
+registerGuardedTool(server, "create_employee", "Create an employee. Confirm with the user first.",
   {
     employee_id: z.number().int().positive(),
     last_name: z.string().trim().min(1).max(20),
@@ -576,27 +823,41 @@ server.tool("create_employee", "Create an employee. Confirm with the user first.
   async ({ employee_id, last_name, first_name, title, title_of_courtesy, birth_date, hire_date,
     address, city, region, postal_code, country, home_phone, extension, notes, reports_to, photo_path }) => {
     if (reports_to === employee_id) return reply({ error: "An employee cannot report to themselves" });
-    if (reports_to) {
-      const manager = await query("SELECT employee_id FROM employees WHERE employee_id=$1", [reports_to]);
-      if (manager.length === 0) return reply({ error: "Reporting manager not found" });
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      if (reports_to) {
+        const manager = (await db.query("SELECT employee_id FROM employees WHERE employee_id=$1", [reports_to])).rows;
+        if (manager.length === 0) {
+          await db.query("ROLLBACK");
+          return reply({ error: "Reporting manager not found" });
+        }
+      }
+      const rows = (await db.query(
+        `INSERT INTO employees
+          (employee_id, last_name, first_name, title, title_of_courtesy, birth_date, hire_date,
+           address, city, region, postal_code, country, home_phone, extension, notes, reports_to, photo_path)
+         VALUES ($1,$2,$3,$4,$5,$6::date,$7::date,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+         RETURNING employee_id, last_name, first_name, title, title_of_courtesy, birth_date,
+                   hire_date, address, city, region, postal_code, country, home_phone,
+                   extension, notes, reports_to, photo_path`,
+        [employee_id, last_name, first_name, title ?? null, title_of_courtesy ?? null,
+         birth_date ?? null, hire_date ?? null, address ?? null, city ?? null, region ?? null,
+         postal_code ?? null, country ?? null, home_phone ?? null, extension ?? null,
+         notes ?? null, reports_to ?? null, photo_path ?? null],
+      )).rows;
+      const embeddings_indexed = await syncEmployeeEmbeddings(db, [rows[0].employee_id]);
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
     }
-    const rows = await query(
-      `INSERT INTO employees
-        (employee_id, last_name, first_name, title, title_of_courtesy, birth_date, hire_date,
-         address, city, region, postal_code, country, home_phone, extension, notes, reports_to, photo_path)
-       VALUES ($1,$2,$3,$4,$5,$6::date,$7::date,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-       RETURNING employee_id, last_name, first_name, title, title_of_courtesy, birth_date,
-                 hire_date, address, city, region, postal_code, country, home_phone,
-                 extension, notes, reports_to, photo_path`,
-      [employee_id, last_name, first_name, title ?? null, title_of_courtesy ?? null,
-       birth_date ?? null, hire_date ?? null, address ?? null, city ?? null, region ?? null,
-       postal_code ?? null, country ?? null, home_phone ?? null, extension ?? null,
-       notes ?? null, reports_to ?? null, photo_path ?? null],
-    );
-    return reply(rows[0]);
   });
 
-server.tool("update_employee", "Update employee details. Confirm with the user first.",
+registerGuardedTool(server, "update_employee", "Update employee details. Confirm with the user first.",
   {
     employee_id: z.number().int().positive(),
     last_name: z.string().trim().min(1).max(20).optional(),
@@ -647,17 +908,32 @@ server.tool("update_employee", "Update employee details. Confirm with the user f
       `${field.column}=$${index + 2}${field.column === "birth_date" || field.column === "hire_date" ? "::date" : ""}`,
     ).join(", ");
     const values = fields.map(field => field.value);
-    const rows = await query(
-      `UPDATE employees SET ${setClause} WHERE employee_id=$1
-       RETURNING employee_id, last_name, first_name, title, title_of_courtesy, birth_date,
-                 hire_date, address, city, region, postal_code, country, home_phone,
-                 extension, notes, reports_to, photo_path`,
-      [args.employee_id, ...values],
-    );
-    return reply(rows[0] ?? { error: "Employee not found" });
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const rows = (await db.query(
+        `UPDATE employees SET ${setClause} WHERE employee_id=$1
+         RETURNING employee_id, last_name, first_name, title, title_of_courtesy, birth_date,
+                   hire_date, address, city, region, postal_code, country, home_phone,
+                   extension, notes, reports_to, photo_path`,
+        [args.employee_id, ...values],
+      )).rows;
+      if (rows.length === 0) {
+        await db.query("ROLLBACK");
+        return reply({ error: "Employee not found" });
+      }
+      const embeddings_indexed = await syncEmployeeEmbeddings(db, [rows[0].employee_id]);
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
   });
 
-server.tool("create_order", "Create a one-product order and reduce stock. Confirm with the user first.",
+registerGuardedTool(server, "create_order", "Create a one-product order and reduce stock. Confirm with the user first.",
   { customer_id: z.string(), product_id: z.number().int(), quantity: z.number().int().positive() },
   async ({ customer_id, product_id, quantity }) => {
     const db = await pool.connect();
@@ -676,8 +952,11 @@ server.tool("create_order", "Create a one-product order and reduce stock. Confir
       await db.query(
         "INSERT INTO order_details (order_id, product_id, unit_price, quantity, discount) VALUES ($1,$2,$3,$4,0)",
         [order_id, product_id, p.unit_price, quantity]);
+      const embeddings_indexed =
+        (await syncOrderEmbeddings(db, [order_id])) +
+        (await syncProductEmbeddings(db, { productIds: [product_id] }));
       await db.query("COMMIT");
-      return reply({ order_id, total: Number((p.unit_price * quantity).toFixed(2)) });
+      return reply({ order_id, total: Number((p.unit_price * quantity).toFixed(2)), embeddings_indexed });
     } catch (e) {
       await db.query("ROLLBACK");
       return reply({ error: (e as Error).message });
